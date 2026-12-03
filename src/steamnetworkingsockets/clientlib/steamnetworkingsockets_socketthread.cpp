@@ -101,9 +101,12 @@ constexpr int k_msMaxPollWait = 1000;
 // kernel in ONE sendmmsg() right before the lock is released (PollRawUDPSockets).
 // Only the service thread's locked pass batches: s_bBatchUDPSends is set after it
 // takes the lock and cleared after the flush before it lets go, so an API thread
-// that sends under the lock (handshake, close) still sends at once. Linux only;
-// every other platform keeps the per-datagram path. The wire bytes are the same.
-#if defined(__linux__) && !defined(__ANDROID__) && !defined(PLATFORM_NO_SENDMSG)
+// that sends under the lock (handshake, close) still sends at once. Linux and
+// FreeBSD (sendmmsg since 11.0, same mmsghdr; 2026-12-03: FreeBSD game boxes made
+// ~125k sendmsg calls/30 s for 2 club worlds where Linux made ~1.4k sendmmsg, the
+// largest part of its +18 % kernel time); every other platform keeps the
+// per-datagram path. The wire bytes are the same.
+#if ( defined(__linux__) && !defined(__ANDROID__) || defined(__FreeBSD__) ) && !defined(PLATFORM_NO_SENDMSG)
 	#define REVATE_UDP_SENDMMSG 1
 #else
 	#define REVATE_UDP_SENDMMSG 0
