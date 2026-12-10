@@ -9,6 +9,10 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <pthread.h>
+#include <time.h>
+#endif
 #include <steam/steamnetworkingtypes.h>
 #include <tier1/netadr.h>
 #include <tier1/utlhashmap.h>
@@ -478,7 +482,55 @@ extern void KillSpew();
 // versions if you want
 using ShortDurationMutexImpl = std::mutex; // No recursion, no timeout, should only be held for a short time, so expect low contention.  Good candidate for spinlock.
 using RecursiveMutexImpl = std::recursive_mutex; // Need to able to lock recursively, but don't need to be able to wait with timeout.
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+// revate (2026-12-10): answering the question below - yes, with libc++. Its std::recursive_timed_mutex is a std::mutex
+// plus a condition variable, so every lock() AND every unlock() also locks and unlocks the inner pthread mutex
+// (~18k pthread_mutex_lock per second per club game world on FreeBSD 15: connection lookups, SendMessages, the
+// service thread's PacketReceived and Think). libstdc++ (Linux) maps the type onto one recursive pthread mutex with
+// pthread_mutex_timedlock; this does the same on the BSDs. macOS keeps the std type (it has no pthread_mutex_timedlock).
+class RecursiveTimedMutexPosix
+{
+public:
+	RecursiveTimedMutexPosix()
+	{
+		pthread_mutexattr_t attr;
+		pthread_mutexattr_init( &attr );
+		pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+		pthread_mutex_init( &m_mutex, &attr );
+		pthread_mutexattr_destroy( &attr );
+	}
+	~RecursiveTimedMutexPosix() { pthread_mutex_destroy( &m_mutex ); }
+	RecursiveTimedMutexPosix( const RecursiveTimedMutexPosix & ) = delete;
+	RecursiveTimedMutexPosix &operator=( const RecursiveTimedMutexPosix & ) = delete;
+	void lock() { pthread_mutex_lock( &m_mutex ); }
+	void unlock() { pthread_mutex_unlock( &m_mutex ); }
+	bool try_lock() { return pthread_mutex_trylock( &m_mutex ) == 0; }
+	template <class Rep, class Period>
+	bool try_lock_for( const std::chrono::duration<Rep, Period> &timeout )
+	{
+		if ( pthread_mutex_trylock( &m_mutex ) == 0 )
+			return true;
+		const long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>( timeout ).count();
+		if ( ns <= 0 )
+			return false;
+		struct timespec deadline;
+		clock_gettime( CLOCK_REALTIME, &deadline ); // pthread_mutex_timedlock waits against CLOCK_REALTIME
+		deadline.tv_sec += (time_t)( ns / 1000000000LL );
+		deadline.tv_nsec += (long)( ns % 1000000000LL );
+		if ( deadline.tv_nsec >= 1000000000L )
+		{
+			deadline.tv_sec += 1;
+			deadline.tv_nsec -= 1000000000L;
+		}
+		return pthread_mutex_timedlock( &m_mutex, &deadline ) == 0;
+	}
+private:
+	pthread_mutex_t m_mutex;
+};
+using RecursiveTimedMutexImpl = RecursiveTimedMutexPosix;
+#else
 using RecursiveTimedMutexImpl = std::recursive_timed_mutex; // Recursion, and need to be able to wait with timeout.  (Does this ability actually add any extra work on any OS we care about?)
+#endif
 
 /// Debug record for a lock.
 struct LockDebugInfo
